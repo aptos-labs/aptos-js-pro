@@ -11,6 +11,9 @@ env:
   APTOS_TESTNET_API_KEY: ${{ secrets.APTOS_TESTNET_API_KEY }}
   APTOS_MAINNET_API_KEY: ${{ secrets.APTOS_MAINNET_API_KEY }}
 
+permissions:
+  contents: read
+
 jobs:
   run-all-checks:
     name: Run All Checks
