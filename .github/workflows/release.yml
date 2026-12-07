@@ -4,53 +4,352 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
-concurrency: ${{ github.workflow }}-${{ github.ref }}
+permissions: {}
 
 jobs:
-  release:
-    name: Release
+  version-pr:
+    name: Update Version Packages PR
     runs-on: ubuntu-latest
+    # Scoped per job rather than workflow-wide so a stage-publish job waiting on
+    # npm-publish environment approval does not block subsequent Version PR runs.
+    concurrency:
+      group: ${{ github.workflow }}-version-pr-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
-      actions: write
-      pull-requests: write
       contents: write
+      pull-requests: write
+    outputs:
+      has_changesets: ${{ steps.changesets.outputs.has-changesets }}
+      has_unpublished: ${{ steps.unpublished.outputs.has_unpublished }}
+      unpublished_packages: ${{ steps.unpublished.outputs.unpublished_packages }}
     steps:
-      - name: Checkout Repo
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-
       - name: Authenticate as Aptos Labs Bot
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        id: generate-token
+        id: authenticate
         with:
           app-id: ${{ vars.APTOS_LABS_BOT_APP_ID }}
           private-key: ${{ secrets.APTOS_LABS_BOT_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
 
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Setup pnpm
-        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
 
       - name: Setup Node.js 22.x
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.x
+
+      - name: Setup safe-chain (supply-chain guard)
+        uses: aptos-labs/actions/aikidosec-safe-chain@a96c7e9f20f4d58fb2f04479598680f6c5abe325 # main
+
+      - name: Allow first-party @aptos-labs/* and fast-updating deps through safe-chain age gate
+        run: echo "SAFE_CHAIN_MINIMUM_PACKAGE_AGE_EXCLUSIONS=@aptos-labs/* baseline-browser-mapping caniuse-lite" >> "$GITHUB_ENV"
+
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Only manages the "Version Packages" PR; actual builds and staged npm
+      # publishes are isolated in downstream jobs so write tokens and OIDC
+      # tokens are never held in the same job.
+      - name: Create or Update Version Packages PR
+        id: changesets
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          github-token: ${{ steps.authenticate.outputs.token }}
+
+      - name: Check whether published packages have unpublished versions on npm
+        id: unpublished
+        if: steps.changesets.outputs.has-changesets == 'false'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # On push, only stage when a publishable package's package.json actually
+          # changed (e.g. a Version Packages PR merged) so unrelated commits to main
+          # don't queue duplicate approvals while a release sits in staging.
+          # workflow_dispatch always checks all publishable packages.
+          if [[ "$EVENT_NAME" == "push" && -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+            if [ -z "$(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA" -- 'packages/js-pro/package.json' 'packages/react/package.json')" ]; then
+              echo "No publishable package.json changed in this push; skipping publish check."
+              echo "has_unpublished=false" >> "$GITHUB_OUTPUT"
+              echo "unpublished_packages=[]" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          node <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          // Ordered in dependency order: @aptos-labs/react peer-depends on @aptos-labs/js-pro.
+          const packageDirs = ["packages/js-pro", "packages/react"];
+
+          (async () => {
+            const unpublished = [];
+            for (const dir of packageDirs) {
+              const pkg = JSON.parse(
+                fs.readFileSync(path.join(dir, "package.json"), "utf8"),
+              );
+              const url = `https://registry.npmjs.org/${encodeURIComponent(pkg.name)}/${encodeURIComponent(pkg.version)}`;
+              const res = await fetch(url);
+              const isUnpublished = res.status === 404;
+              if (!isUnpublished && !res.ok) {
+                throw new Error(`Unexpected npm status ${res.status} for ${url}`);
+              }
+              const distTag = pkg.version.includes("-") ? "next" : "latest";
+              console.log(
+                `${pkg.name}@${pkg.version}: unpublished=${isUnpublished}, dist_tag=${distTag}`,
+              );
+              if (isUnpublished) {
+                unpublished.push({
+                  dir,
+                  name: pkg.name,
+                  version: pkg.version,
+                  distTag,
+                });
+              }
+            }
+
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              `has_unpublished=${unpublished.length > 0}\n`,
+            );
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              `unpublished_packages=${JSON.stringify(unpublished)}\n`,
+            );
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+
+  build:
+    name: Build & pack packages
+    needs: version-pr
+    if: needs.version-pr.outputs.has_changesets == 'false' && needs.version-pr.outputs.has_unpublished == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      - name: Setup Node.js 22.x
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.x
+
+      - name: Setup safe-chain (supply-chain guard)
+        uses: aptos-labs/actions/aikidosec-safe-chain@a96c7e9f20f4d58fb2f04479598680f6c5abe325 # main
+
+      - name: Allow first-party @aptos-labs/* and fast-updating deps through safe-chain age gate
+        run: echo "SAFE_CHAIN_MINIMUM_PACKAGE_AGE_EXCLUSIONS=@aptos-labs/* baseline-browser-mapping caniuse-lite" >> "$GITHUB_ENV"
+
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages
+        run: pnpm build --filter=@aptos-labs/js-pro --filter=@aptos-labs/react
+
+      - name: Pack unpublished tarballs
+        env:
+          UNPUBLISHED_PACKAGES: ${{ needs.version-pr.outputs.unpublished_packages }}
+        run: |
+          set -euo pipefail
+          node <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { spawnSync } = require("node:child_process");
+
+          const allowedDirs = new Set(["packages/js-pro", "packages/react"]);
+          const packages = JSON.parse(process.env.UNPUBLISHED_PACKAGES || "[]");
+          if (!Array.isArray(packages) || packages.length === 0) {
+            throw new Error("UNPUBLISHED_PACKAGES must be a non-empty JSON array");
+          }
+
+          const packDir = path.join(process.env.RUNNER_TEMP, "pack");
+          fs.mkdirSync(packDir, { recursive: true });
+
+          const manifest = [];
+          const seenTarballs = new Set();
+
+          for (const pkg of packages) {
+            if (!allowedDirs.has(pkg.dir)) {
+              throw new Error(`Unexpected package directory: ${pkg.dir}`);
+            }
+
+            const result = spawnSync(
+              "pnpm",
+              ["--dir", pkg.dir, "pack", "--pack-destination", packDir],
+              { encoding: "utf8" },
+            );
+            if (result.stdout) process.stdout.write(result.stdout);
+            if (result.stderr) process.stderr.write(result.stderr);
+            if (result.error) throw result.error;
+            if (result.status !== 0) {
+              throw new Error(`pnpm pack failed for ${pkg.dir} with exit code ${result.status}`);
+            }
+
+            const currentTarballs = fs
+              .readdirSync(packDir)
+              .filter((f) => f.endsWith(".tgz") && !seenTarballs.has(f));
+            if (currentTarballs.length !== 1) {
+              throw new Error(
+                `Expected 1 new tarball for ${pkg.dir}, found ${currentTarballs.length}`,
+              );
+            }
+
+            const tarball = currentTarballs[0];
+            seenTarballs.add(tarball);
+            manifest.push({
+              tarball,
+              name: pkg.name,
+              version: pkg.version,
+              distTag: pkg.distTag,
+            });
+          }
+
+          fs.writeFileSync(
+            path.join(packDir, "manifest.json"),
+            JSON.stringify(manifest, null, 2) + "\n",
+          );
+          console.log("Packed manifest:", JSON.stringify(manifest, null, 2));
+          EOF
+          ls -la "${RUNNER_TEMP}/pack"
+
+      - name: Upload packed tarballs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-pack
+          path: ${{ runner.temp }}/pack/
+          if-no-files-found: error
+          retention-days: 7
+
+  stage-publish:
+    name: Stage packages on npm
+    needs: [version-pr, build]
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    concurrency:
+      group: ${{ github.workflow }}-stage-publish-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # Required for npm OIDC trusted publishers + provenance
+    steps:
+      - name: Download packed tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-pack
+          path: ./pack
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: "12.21.0"
+
+      - name: Setup Node.js 22.x
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22.x
           registry-url: "https://registry.npmjs.org"
 
-      - name: Install Dependencies
-        run: pnpm i
+      # Stages the pre-built tarballs via npm OIDC trusted publishing (no
+      # NPM_TOKEN / NODE_AUTH_TOKEN secret). Requires a one-time Trusted
+      # Publisher config on npmjs.com for each package (repo
+      # aptos-labs/aptos-js-pro, workflow release.yml, environment npm-publish).
+      # Maintainers finalize publication with 2FA via `pnpm stage approve`.
+      - name: Stage tarballs on npm (OIDC trusted publishing)
+        run: |
+          set -euo pipefail
+          node <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { spawnSync } = require("node:child_process");
 
-      - name: Build Packages
-        run: pnpm build --filter=@aptos-labs/js-pro --filter=@aptos-labs/react
+          const packDir = path.resolve("pack");
+          const manifest = JSON.parse(
+            fs.readFileSync(path.join(packDir, "manifest.json"), "utf8"),
+          );
+          if (!Array.isArray(manifest) || manifest.length === 0) {
+            throw new Error("Expected a non-empty pack/manifest.json");
+          }
 
-      - name: Create Release Pull Request or Publish to npm
-        id: changesets
-        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
-        with:
-          github-token: ${{ steps.generate-token.outputs.token }}
-          # This expects you to have a script called release which does a build for your packages and calls changeset publish
-          publish-script: pnpm release
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          const actualTarballs = new Set(
+            fs.readdirSync(packDir).filter((f) => f.endsWith(".tgz")),
+          );
+          if (actualTarballs.size !== manifest.length) {
+            throw new Error(
+              `Tarball count mismatch: manifest has ${manifest.length}, ./pack has ${actualTarballs.size}`,
+            );
+          }
+
+          for (const entry of manifest) {
+            if (
+              typeof entry.tarball !== "string" ||
+              path.basename(entry.tarball) !== entry.tarball ||
+              !entry.tarball.endsWith(".tgz") ||
+              !actualTarballs.has(entry.tarball)
+            ) {
+              throw new Error(`Invalid tarball entry in manifest: ${JSON.stringify(entry)}`);
+            }
+
+            const tarballPath = `./pack/${entry.tarball}`;
+            const distTag = entry.distTag || "latest";
+            console.log(
+              `Staging ${entry.name}@${entry.version} (${tarballPath}) with dist-tag=${distTag}...`,
+            );
+
+            const result = spawnSync(
+              "pnpm",
+              [
+                "stage",
+                "publish",
+                tarballPath,
+                "--provenance",
+                "--access",
+                "public",
+                "--tag",
+                distTag,
+                "--no-git-checks",
+              ],
+              { encoding: "utf8" },
+            );
+            if (result.stdout) process.stdout.write(result.stdout);
+            if (result.stderr) process.stderr.write(result.stderr);
+            if (result.error) throw result.error;
+            if (result.status !== 0) {
+              const combined = `${result.stdout || ""}\n${result.stderr || ""}`;
+              const isRegistryConflict =
+                /\bERR_PNPM_FETCH_409\b|\bEPUBLISHCONFLICT\b|\bE409\b|\bHTTP\s+409\b|\b409\s+Conflict\b|status(?:\s+code)?\s+409\b|cannot publish over (?:the )?previously (?:published|staged) versions?\b|already staged\b/i.test(
+                  combined,
+                );
+              if (isRegistryConflict) {
+                console.log(
+                  `Skipping ${entry.name}@${entry.version} (${tarballPath}): already staged on npm.`,
+                );
+                continue;
+              }
+              throw new Error(
+                `pnpm stage publish failed for ${entry.name}@${entry.version} (${tarballPath}) with exit code ${result.status}`,
+              );
+            }
+          }
+          EOF
