@@ -48,7 +48,7 @@
   },
   "devDependencies": {
     "@aptos-labs/eslint-config-petra": "workspace:*",
-    "@aptos-labs/ts-sdk": "^8.0.0",
+    "@aptos-labs/ts-sdk": "^8.0.1",
     "@graphql-codegen/add": "^8.0.0",
     "@graphql-codegen/cli": "^8.0.0",
     "@graphql-codegen/import-types-preset": "^5.0.0",
