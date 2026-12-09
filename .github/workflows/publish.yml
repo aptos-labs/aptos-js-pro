@@ -61,8 +61,8 @@ jobs:
       - name: Setup safe-chain (supply-chain guard)
         uses: aptos-labs/actions/aikidosec-safe-chain@a96c7e9f20f4d58fb2f04479598680f6c5abe325 # main
 
-      - name: Allow first-party @aptos-labs/* and fast-updating deps through safe-chain age gate
-        run: echo "SAFE_CHAIN_MINIMUM_PACKAGE_AGE_EXCLUSIONS=@aptos-labs/*,baseline-browser-mapping,caniuse-lite" >> "$GITHUB_ENV"
+      - name: Allow first-party @aptos-labs/*, @petra-app/*, and fast-updating deps through safe-chain age gate
+        run: echo "SAFE_CHAIN_MINIMUM_PACKAGE_AGE_EXCLUSIONS=@aptos-labs/*,@petra-app/*,baseline-browser-mapping,caniuse-lite" >> "$GITHUB_ENV"
 
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
@@ -178,8 +178,8 @@ jobs:
       - name: Setup safe-chain (supply-chain guard)
         uses: aptos-labs/actions/aikidosec-safe-chain@a96c7e9f20f4d58fb2f04479598680f6c5abe325 # main
 
-      - name: Allow first-party @aptos-labs/* and fast-updating deps through safe-chain age gate
-        run: echo "SAFE_CHAIN_MINIMUM_PACKAGE_AGE_EXCLUSIONS=@aptos-labs/*,baseline-browser-mapping,caniuse-lite" >> "$GITHUB_ENV"
+      - name: Allow first-party @aptos-labs/*, @petra-app/*, and fast-updating deps through safe-chain age gate
+        run: echo "SAFE_CHAIN_MINIMUM_PACKAGE_AGE_EXCLUSIONS=@aptos-labs/*,@petra-app/*,baseline-browser-mapping,caniuse-lite" >> "$GITHUB_ENV"
 
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
