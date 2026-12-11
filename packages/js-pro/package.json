@@ -43,7 +43,7 @@
     "zustand": "^5.0.14"
   },
   "peerDependencies": {
-    "@aptos-labs/ts-sdk": ">=6.0.0",
+    "@aptos-labs/ts-sdk": "^8.0.0",
     "typescript": ">=5.0.4"
   },
   "devDependencies": {
